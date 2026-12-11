@@ -2,6 +2,8 @@
 
 Per-game CPU, GPU and memory clocks for Switch 2 under kaiHEN.
 
+<img src="screenshot.jpg" alt="Screenshot" width="800">
+
 - `plugin/` – `ovrclock.nso`. Holds the clocks for each game’s profile through `clkrst`.
 - `app/` – `ovrclock.nro`. Companion homebrew that shows current clocks and lets you edit profiles.
 - `common/ovrclock_ipc.h` – IPC protocol between the two.
