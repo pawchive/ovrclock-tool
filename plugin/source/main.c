@@ -14,11 +14,12 @@
 // put back when no profile applies, when no game runs, when the SoC reaches
 // the temperature limit, and when the plugin stops.
 //
-// Every 2 s it reads the SoC and board temperatures (ts) and whether the
-// console is docked (apm), as Ultrahand's Switch 2 branch does.
+// Every 2 s it reads the SoC and board temperatures (ts) and the CPU
+// voltage (rgltr) over sessions it opens once and keeps. Every 6 s it checks
+// whether the console is docked (apm), opening apm only for that one read.
 //
-// Service lookups: only clkrst, pm:dmnt, ts and apm, all known to exist on
-// Switch 2. Through kaiHEN's SM proxy, a lookup of a service that does not
+// Service lookups: only clkrst, pm:dmnt, ts, apm and rgltr, all known to
+// exist on Switch 2. Through kaiHEN's SM proxy, a lookup of a service that does not
 // exist stalls HEN and every program (kaiHEN hen/source/sm_proxy.hpp), so no
 // other names are looked up.
 #include <stdarg.h>
@@ -51,7 +52,9 @@ void __appExit(void) {}
 #define CONFIG_MAX_SIZE (16 * 1024)
 #define MAX_PROFILES 128
 #define POLL_NS 500000000LL
-#define SENSOR_EVERY 4                // polls between temperature/mode reads (2 s)
+#define SENSOR_EVERY 4                // polls between temperature/voltage reads (2 s)
+#define MODE_EVERY 3                  // sensor reads between docked checks (6 s)
+#define REOPEN_AFTER 30               // sensor reads before retrying a session that would not open (60 s)
 #define DEFAULT_TEMP_LIMIT_C 80
 #define TEMP_HYSTERESIS_C 5           // clocks come back this far below the limit
 
@@ -543,20 +546,65 @@ static void updateGame(void) {
 // Temperatures and docked state, as Ultrahand's Switch 2 branch reads them
 //-----------------------------------------------------------------------------
 
-// One ts session per read, closed again (Ultrahand ReadTsTemperature).
-static s16 readTemperature(u32 device_code) {
-    TsSession session = {};
-    if (R_FAILED(tsOpenSession(&session, device_code))) return OVRCLOCK_TEMP_UNKNOWN;
+// A session the plugin opens once and keeps. If it will not open, the next
+// try waits REOPEN_AFTER sensor reads, so a refused service is not asked
+// again every 2 s. If a read on it fails, it is closed and reopened next time.
+typedef struct {
+    bool open;
+    u32 wait;  // sensor reads left before the next open attempt
+} Held;
+
+static bool heldMayOpen(Held* h) {
+    if (h->open) return true;
+    if (h->wait) {
+        h->wait--;
+        return false;
+    }
+    return true;
+}
+
+static void heldOpenFailed(Held* h) {
+    h->wait = REOPEN_AFTER;
+}
+
+// ts is served by ptm. One session per sensor, kept open.
+typedef struct {
+    Held held;
+    u32 device_code;
+    TsSession session;
+} TsSensor;
+
+static TsSensor g_soc_sensor = {.device_code = TsDeviceCode_LocationExternal};
+static TsSensor g_pcb_sensor = {.device_code = TsDeviceCode_LocationInternal};
+
+static void closeTsSensor(TsSensor* t) {
+    if (!t->held.open) return;
+    tsSessionClose(&t->session);
+    t->held.open = false;
+}
+
+static s16 readTemperature(TsSensor* t) {
+    if (!heldMayOpen(&t->held)) return OVRCLOCK_TEMP_UNKNOWN;
+    if (!t->held.open) {
+        if (R_FAILED(tsOpenSession(&t->session, t->device_code))) {
+            heldOpenFailed(&t->held);
+            return OVRCLOCK_TEMP_UNKNOWN;
+        }
+        t->held.open = true;
+    }
     float celsius = 0.0f;
-    Result rc = tsSessionGetTemperature(&session, &celsius);
-    tsSessionClose(&session);
-    if (R_FAILED(rc) || celsius < -100.0f || celsius > 200.0f) return OVRCLOCK_TEMP_UNKNOWN;
+    if (R_FAILED(tsSessionGetTemperature(&t->session, &celsius))) {
+        closeTsSensor(t);
+        return OVRCLOCK_TEMP_UNKNOWN;
+    }
+    if (celsius < -100.0f || celsius > 200.0f) return OVRCLOCK_TEMP_UNKNOWN;
     return (s16)(celsius * 10.0f);
 }
 
-// "apm" is served by AM, the applet manager, which launches games: open it
-// for one GetPerformanceMode and close it. Ultrahand found that holding an apm
-// session kept games and homebrew from launching (its issue #350).
+// "apm" is served by AM, the applet manager, which launches games, so it is
+// the one service not kept open: Ultrahand found that holding an apm session
+// kept games and homebrew from launching (its issue #350). It is opened for
+// one GetPerformanceMode and closed, every MODE_EVERY sensor reads.
 static bool readDocked(bool* out_docked) {
     Service apm;
     if (R_FAILED(smGetService(&apm, "apm"))) return false;
@@ -573,40 +621,52 @@ static bool readDocked(bool* out_docked) {
 // exposes on Switch 2.
 #define RGLTR_DEVICECODE_CPU 0x3A000003u
 
-// Reads the live CPU rail voltage from "rgltr"
-// (nn::regulator::IRegulatorManager). It opens a session on the CPU rail
-// (manager cmd 0 OpenSession) and reads GetVoltageInMicroVolt (session cmd 4);
-// both are read-only. It never calls RequestOutput (session cmd 0) or
-// RequestVoltageInMicroVolt (session cmd 5), so it cannot change any voltage.
-// The regulator state table reports only a static setpoint; this session
-// getter reads the live value, as ovrclock-rgltrprobe confirmed. Opened and
-// closed per read, like apm, so nothing is held. Sets *out_uv on success.
-static bool readCpuVoltage(u32* out_uv) {
-    Service rgltr;
-    if (R_FAILED(smGetService(&rgltr, "rgltr"))) return false;
+// "rgltr" (nn::regulator::IRegulatorManager) is served by pcv. The plugin
+// opens the manager and one session on the CPU rail (manager cmd 0
+// OpenSession) and keeps both. It only ever calls GetVoltageInMicroVolt
+// (session cmd 4), which reads the live voltage; it never calls RequestOutput
+// (session cmd 0) or RequestVoltageInMicroVolt (session cmd 5), so it cannot
+// change any voltage. (The manager's state table holds only a static
+// setpoint, as ovrclock-rgltrprobe showed.)
+static Held g_rgltr_held;
+static Service g_rgltr, g_rgltr_cpu;
+static bool g_rgltr_manager_open;
 
-    Service session = {0};
-    u32 device_code = RGLTR_DEVICECODE_CPU;
-    Result rc = serviceDispatchIn(&rgltr, 0, device_code,  // OpenSession
-                                  .out_num_objects = 1, .out_objects = &session);
-    bool ok = false;
-    if (R_SUCCEEDED(rc)) {
-        u32 uv = 0;
-        rc = serviceDispatchOut(&session, 4, uv);  // GetVoltageInMicroVolt
-        if (R_SUCCEEDED(rc)) {
-            *out_uv = uv;
-            ok = true;
+static void closeRgltr(void) {
+    if (g_rgltr_held.open) serviceClose(&g_rgltr_cpu);
+    if (g_rgltr_manager_open) serviceClose(&g_rgltr);
+    g_rgltr_held.open = false;
+    g_rgltr_manager_open = false;
+}
+
+static bool readCpuVoltage(u32* out_uv) {
+    if (!heldMayOpen(&g_rgltr_held)) return false;
+    if (!g_rgltr_held.open) {
+        u32 device_code = RGLTR_DEVICECODE_CPU;
+        if (!g_rgltr_manager_open && R_SUCCEEDED(smGetService(&g_rgltr, "rgltr")))
+            g_rgltr_manager_open = true;
+        if (!g_rgltr_manager_open ||
+            R_FAILED(serviceDispatchIn(&g_rgltr, 0, device_code,  // OpenSession
+                                       .out_num_objects = 1, .out_objects = &g_rgltr_cpu))) {
+            closeRgltr();
+            heldOpenFailed(&g_rgltr_held);
+            return false;
         }
-        serviceClose(&session);
+        g_rgltr_held.open = true;
     }
-    serviceClose(&rgltr);
-    return ok;
+    u32 uv = 0;
+    if (R_FAILED(serviceDispatchOut(&g_rgltr_cpu, 4, uv))) {  // GetVoltageInMicroVolt
+        closeRgltr();
+        return false;
+    }
+    *out_uv = uv;
+    return true;
 }
 
 static void updateSensors(void) {
     if (g_have_ts) {
-        g_soc_dc = readTemperature(TsDeviceCode_LocationExternal);
-        g_pcb_dc = readTemperature(TsDeviceCode_LocationInternal);
+        g_soc_dc = readTemperature(&g_soc_sensor);
+        g_pcb_dc = readTemperature(&g_pcb_sensor);
     }
 
     u32 uv = 0;
@@ -623,12 +683,15 @@ static void updateSensors(void) {
         g_rgltr_logged = true;
     }
 
-    bool docked = false;
-    bool known = readDocked(&docked);
-    if (known != g_mode_known || docked != g_docked)
-        appendLog("mode: %s\n", known ? g_mode_names[docked] : "unknown (using handheld)");
-    g_mode_known = known;
-    g_docked = known && docked;
+    static u32 mode_round;
+    if (mode_round++ % MODE_EVERY == 0) {
+        bool docked = false;
+        bool known = readDocked(&docked);
+        if (known != g_mode_known || docked != g_docked)
+            appendLog("mode: %s\n", known ? g_mode_names[docked] : "unknown (using handheld)");
+        g_mode_known = known;
+        g_docked = known && docked;
+    }
 
     // Temperature limit, with hysteresis so clocks don't flap at the edge.
     // An unreadable temperature changes nothing.
@@ -846,6 +909,9 @@ int main(void) {
     mutexUnlock(&g_lock);
 
     if (service.started) pluginServiceStop(&service);
+    closeRgltr();
+    closeTsSensor(&g_soc_sensor);
+    closeTsSensor(&g_pcb_sensor);
     if (g_have_ts) tsExit();
     if (R_SUCCEEDED(pm_rc)) pmdmntExit();
     if (R_SUCCEEDED(clk_rc)) clkrstExit();
