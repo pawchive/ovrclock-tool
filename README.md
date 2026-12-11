@@ -21,4 +21,4 @@ make -C app
 
 1. Copy `plugin/ovrclock.nso` → `sdmc:/kaihen/plugins/`
 2. Copy `app/ovrclock.nro` → `sdmc:/switch/`
-3. Restart your Switch 2 (or have a newer kaiHEN with hot reloading and reload kaiHEN)
+3. Restart your Switch 2 (or have kaiHEN 1.0 and use KaiHEN Updater to reload plugins without restarting)
