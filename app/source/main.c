@@ -99,10 +99,6 @@ static Result clearProfile(u64 program_id) {
     return serviceDispatchIn(&g_plugin, OvrCmd_ClearProfile, program_id);
 }
 
-static Result setTempLimit(u32 celsius) {
-    return serviceDispatchIn(&g_plugin, OvrCmd_SetTempLimit, celsius);
-}
-
 static Result setEnabled(bool enabled) {
     u32 in = enabled;
     return serviceDispatchIn(&g_plugin, OvrCmd_SetEnabled, in);
@@ -311,16 +307,11 @@ static void drawHeader(void) {
     printTemp(g_status.soc_temp_dc);
     printf("   Board: ");
     printTemp(g_status.pcb_temp_dc);
-    if (g_status.temp_limit_c) printf("   Limit: %u C", g_status.temp_limit_c);
-    else printf("   Limit: \x1b[33moff\x1b[0m");
     printf("\n");
     if (f & OvrStatusFlag_VoltageKnown) {
         u32 uv = g_status.cpu_voltage_uv;
         printf("CPU voltage: %u.%03u V\n", uv / 1000000, (uv / 1000) % 1000);
     }
-    if (f & OvrStatusFlag_TooHot)
-        printf("\x1b[31mSoC at the temperature limit: clocks are back with the system until it\n"
-               "cools %d C below it.\x1b[0m\n", 5);
     printf("Running game: ");
     if (g_status.program_id) {
         printGameName(g_status.program_id);
@@ -407,7 +398,7 @@ static void drawFooter(void) {
     if (g_screen == ScreenList) {
         printf("\x1b[2mClocks in MHz; system = left to the system. Green = clocks changed.\x1b[0m");
         bottomRow(1);
-        printf("Up/Down choose   A edit   Y %s ovrclock   L/R temp limit   + exit",
+        printf("Up/Down choose   A edit   Y %s ovrclock   + exit",
                (g_status.flags & OvrStatusFlag_Enabled) ? "disable" : "enable");
     } else {
         printf("Up/Down choose   Left/Right change   Y copy handheld to docked");
@@ -456,17 +447,6 @@ static void handleList(u64 down) {
     if (down & HidNpadButton_Y) {
         Result rc = setEnabled(!(g_status.flags & OvrStatusFlag_Enabled));
         snprintf(g_message, sizeof(g_message), R_SUCCEEDED(rc) ? "Saved." : "Failed: 0x%08X", rc);
-    }
-    // Temperature limit: off, then 60-95 C in steps of 5.
-    if (down & (HidNpadButton_L | HidNpadButton_R)) {
-        int limit = g_status.temp_limit_c;
-        if (down & HidNpadButton_R) limit = limit == 0 ? 60 : limit + 5;
-        if (down & HidNpadButton_L) limit = limit <= 60 ? 0 : limit - 5;
-        if (limit > 95) limit = 95;
-        Result rc = setTempLimit((u32)limit);
-        if (R_FAILED(rc)) snprintf(g_message, sizeof(g_message), "Failed: 0x%08X", rc);
-        else if (limit) snprintf(g_message, sizeof(g_message), "Temperature limit %d C.", limit);
-        else snprintf(g_message, sizeof(g_message), "Temperature limit off: nothing protects against heat.");
     }
 }
 

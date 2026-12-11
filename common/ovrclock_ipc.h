@@ -10,7 +10,7 @@
 #include <switch.h>
 
 #define OVRCLOCK_SERVICE_NAME "ovrclock"
-#define OVRCLOCK_PROTOCOL_VERSION 3
+#define OVRCLOCK_PROTOCOL_VERSION 4
 
 // A CPU voltage that could not be read.
 #define OVRCLOCK_VOLTAGE_UNKNOWN 0u
@@ -46,22 +46,19 @@ typedef enum {
                               // Games to show in the app: recently played
                               // first, then others with a profile.
                               // NotFound past the end.
-    OvrCmd_SetTempLimit = 8,  // in: u32 celsius (0 = off)  out: -  (saved to SD)
 } OvrCmd;
 
 enum {
     OvrStatusFlag_Enabled = BIT(0),
     OvrStatusFlag_Docked = BIT(1),      // valid when ModeKnown
     OvrStatusFlag_ModeKnown = BIT(2),
-    OvrStatusFlag_TooHot = BIT(3),      // temperature limit reached: clocks left to the system
     OvrStatusFlag_VoltageKnown = BIT(4),  // cpu_voltage_uv holds a real reading
 };
 
 typedef struct {
     u16 version;                     // OVRCLOCK_PROTOCOL_VERSION
     u16 flags;                       // OvrStatusFlag_*
-    u16 temp_limit_c;                // SoC limit in degrees C, 0 = off
-    u16 reserved;
+    u16 reserved[2];
     u64 program_id;                  // running game, 0 if none
     u32 current_hz[OvrModule_Count];
     u32 target_hz[OvrModule_Count];  // what the plugin holds the clock at, 0 = system

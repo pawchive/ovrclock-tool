@@ -11,8 +11,8 @@
 // half. For each clock with a rate it sets that rate through clkrst, and sets
 // it again whenever the system changes it (a dock change, sleep, the game's
 // own performance setting). The rate the system last chose is remembered and
-// put back when no profile applies, when no game runs, when the SoC reaches
-// the temperature limit, and when the plugin stops.
+// put back when no profile applies, when no game runs, and when the plugin
+// stops.
 //
 // Every 2 s it reads the SoC and board temperatures (ts) and the CPU
 // voltage (rgltr) over sessions it opens once and keeps. Every 6 s it checks
@@ -55,8 +55,6 @@ void __appExit(void) {}
 #define SENSOR_EVERY 4                // polls between temperature/voltage reads (2 s)
 #define MODE_EVERY 3                  // sensor reads between docked checks (6 s)
 #define REOPEN_AFTER 30               // sensor reads before retrying a session that would not open (60 s)
-#define DEFAULT_TEMP_LIMIT_C 80
-#define TEMP_HYSTERESIS_C 5           // clocks come back this far below the limit
 
 //-----------------------------------------------------------------------------
 // State
@@ -94,8 +92,6 @@ static u64 g_program_id;                  // running game, 0 if none
 static u64 g_last_pid;
 static u64 g_recent[MAX_RECENT];          // most recent first, 0-terminated
 
-static u32 g_temp_limit_c = DEFAULT_TEMP_LIMIT_C;  // 0 = off
-static bool g_too_hot;                    // at the limit: clocks left to the system
 static s16 g_soc_dc = OVRCLOCK_TEMP_UNKNOWN, g_pcb_dc = OVRCLOCK_TEMP_UNKNOWN;
 static bool g_mode_known, g_docked;
 static bool g_have_ts;
@@ -229,7 +225,6 @@ static bool parseHex64(const char* s, u64* out) {
 
 static void loadConfig(void) {
     g_enabled = true;
-    g_temp_limit_c = DEFAULT_TEMP_LIMIT_C;
     g_profile_count = 0;
     if (!g_sd_open) return;
 
@@ -285,10 +280,6 @@ static void loadConfig(void) {
             char* value = trim(eq + 1);
             if (section == SecMain && strcmp(key, "enabled") == 0) {
                 g_enabled = strcmp(value, "0") != 0 && strcmp(value, "false") != 0;
-            } else if (section == SecMain && strcmp(key, "temp_limit") == 0) {
-                u32 hz;  // whole degrees, parsed as "MHz" and scaled back
-                if (parseMhz(value, &hz) && hz / 1000000 <= 120) g_temp_limit_c = hz / 1000000;
-                else appendLog("config line %d: bad temp_limit '%s'\n", line_no, value);
             } else if (section == SecProfile && profile) {
                 // "cpu" sets both modes; "handheld_cpu" / "docked_cpu" one.
                 for (int m = 0; m < OvrModule_Count; m++) {
@@ -312,8 +303,8 @@ static void loadConfig(void) {
     next_line:
         line = next;
     }
-    appendLog("config: loaded, enabled=%d, temp_limit=%u C, %u profile(s)\n", g_enabled,
-              g_temp_limit_c, (unsigned)g_profile_count);
+    appendLog("config: loaded, enabled=%d, %u profile(s)\n", g_enabled,
+              (unsigned)g_profile_count);
 }
 
 static int formatMhz(char* out, size_t size, u32 hz) {
@@ -336,10 +327,8 @@ static void saveConfig(void) {
     } while (0)
 
     EMIT("; ovrclock settings. Rates are in MHz; 0 or a missing key leaves\n"
-         "; that clock to the system. temp_limit is the SoC temperature in C at\n"
-         "; which clocks go back to the system (0 = off). The companion app\n"
-         "; rewrites this file.\n\n");
-    EMIT("[ovrclock]\nenabled = %d\ntemp_limit = %u\n", g_enabled ? 1 : 0, g_temp_limit_c);
+         "; that clock to the system. The companion app rewrites this file.\n\n");
+    EMIT("[ovrclock]\nenabled = %d\n", g_enabled ? 1 : 0);
     // The default profile first, then the games.
     for (int pass = 0; pass < 2; pass++) {
         for (size_t i = 0; i < g_profile_count; i++) {
@@ -467,7 +456,7 @@ static OvrMode currentMode(void) {
 }
 
 static u32 wantedHz(int m) {
-    if (!g_enabled || g_too_hot) return 0;
+    if (!g_enabled) return 0;
     const Profile* p = NULL;
     if (g_program_id) {
         p = findProfile(g_program_id);
@@ -692,21 +681,6 @@ static void updateSensors(void) {
         g_mode_known = known;
         g_docked = known && docked;
     }
-
-    // Temperature limit, with hysteresis so clocks don't flap at the edge.
-    // An unreadable temperature changes nothing.
-    if (g_soc_dc == OVRCLOCK_TEMP_UNKNOWN) return;
-    if (!g_temp_limit_c) {
-        g_too_hot = false;
-    } else if (!g_too_hot && g_soc_dc >= (s32)g_temp_limit_c * 10) {
-        g_too_hot = true;
-        appendLog("SoC %d.%d C reached the %u C limit: clocks back to the system\n",
-                  g_soc_dc / 10, g_soc_dc % 10, g_temp_limit_c);
-    } else if (g_too_hot && g_soc_dc <= ((s32)g_temp_limit_c - TEMP_HYSTERESIS_C) * 10) {
-        g_too_hot = false;
-        appendLog("SoC %d.%d C: below the limit again, profiles back on\n", g_soc_dc / 10,
-                  g_soc_dc % 10);
-    }
 }
 
 //-----------------------------------------------------------------------------
@@ -723,7 +697,6 @@ static Result handleCommand(u32 cmd, const void* in, size_t in_size, void* out,
     switch (cmd) {
     case OvrCmd_GetStatus: {
         OvrStatus s = {.version = OVRCLOCK_PROTOCOL_VERSION,
-                       .temp_limit_c = (u16)g_temp_limit_c,
                        .program_id = g_program_id,
                        .soc_temp_dc = g_soc_dc,
                        .pcb_temp_dc = g_pcb_dc,
@@ -731,7 +704,6 @@ static Result handleCommand(u32 cmd, const void* in, size_t in_size, void* out,
         if (g_enabled) s.flags |= OvrStatusFlag_Enabled;
         if (g_mode_known) s.flags |= OvrStatusFlag_ModeKnown;
         if (g_docked) s.flags |= OvrStatusFlag_Docked;
-        if (g_too_hot) s.flags |= OvrStatusFlag_TooHot;
         if (g_voltage_known) s.flags |= OvrStatusFlag_VoltageKnown;
         for (int m = 0; m < OvrModule_Count; m++) {
             Clock* c = &g_clocks[m];
@@ -806,18 +778,6 @@ static Result handleCommand(u32 cmd, const void* in, size_t in_size, void* out,
         loadConfig();
         *out_size = 0;
         break;
-    case OvrCmd_SetTempLimit: {
-        u32 limit;
-        if (in_size < sizeof(limit)) { rc = BAD_INPUT; break; }
-        memcpy(&limit, in, sizeof(limit));
-        if (limit > 120) { rc = BAD_INPUT; break; }
-        g_temp_limit_c = limit;
-        if (!limit) g_too_hot = false;
-        saveConfig();
-        appendLog("temp limit %u C set by app\n", limit);
-        *out_size = 0;
-        break;
-    }
     case OvrCmd_GetGame: {
         u32 index;
         if (in_size < sizeof(index)) { rc = BAD_INPUT; break; }
@@ -866,7 +826,7 @@ int main(void) {
     g_have_ts = R_SUCCEEDED(ts_rc);
     if (R_FAILED(clk_rc)) appendLog("clkrst FAILED 0x%08X: clocks stay with the system\n", clk_rc);
     if (R_FAILED(pm_rc)) appendLog("pm:dmnt FAILED 0x%08X: cannot see games\n", pm_rc);
-    if (R_FAILED(ts_rc)) appendLog("ts FAILED 0x%08X: no temperatures, no temp limit\n", ts_rc);
+    if (R_FAILED(ts_rc)) appendLog("ts FAILED 0x%08X: no temperatures\n", ts_rc);
     if (R_SUCCEEDED(clk_rc)) openClocks();
     updateSensors();
 
